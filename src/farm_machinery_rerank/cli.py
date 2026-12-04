@@ -51,6 +51,23 @@ def build_argument_parser() -> argparse.ArgumentParser:
     ledger_cmd = subparsers.add_parser("ledger", help="查看最近派单台账记录")
     ledger_cmd.add_argument("--limit", type=int, default=10, help="返回条数上限")
 
+    quota_cmd = subparsers.add_parser("quota-state", help="查看补贴亩数额度池占用与可用余量")
+    quota_cmd.add_argument("--scope", help="额度作用域 ID（默认取策略配置）")
+
+    depart_cmd = subparsers.add_parser("mark-departed", help="登记农机出车，锁定补贴额度")
+    depart_cmd.add_argument("--order-id", required=True, help="派单订单号")
+    depart_cmd.add_argument("--batch-id", help="批次号（可选，用于唯一定位）")
+    depart_cmd.add_argument("--departed-at", help="出车时间 ISO-8601（默认当前时间）")
+
+    cancel_cmd = subparsers.add_parser("cancel-order", help="送达撤单记录并裁定额度释放或保留")
+    cancel_cmd.add_argument("--order-id", required=True, help="派单订单号")
+    cancel_cmd.add_argument("--batch-id", help="批次号（可选）")
+    cancel_cmd.add_argument("--record-id", help="撤单记录编号（可选）")
+    cancel_cmd.add_argument("--cancel-time", help="撤单时间 ISO-8601（默认当前时间）")
+    cancel_cmd.add_argument("--departure-time", help="出车时间 ISO-8601（若已出车）")
+    cancel_cmd.add_argument("--dispatched", action="store_true", help="撤单时农机已经出车（额度保留）")
+    cancel_cmd.add_argument("--reason", help="撤单原因")
+
     serve_cmd = subparsers.add_parser("serve", help="启动纯标准库 HTTP API 服务")
     serve_cmd.add_argument("--host", default="127.0.0.1", help="监听地址")
     serve_cmd.add_argument("--port", type=int, default=8000, help="监听端口")
@@ -127,6 +144,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "ledger":
         summary = pipeline.ledger.list_runs(limit=args.limit)
         print(json.dumps(summary.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "quota-state":
+        snapshot = pipeline.subsidy_quota_snapshot(args.scope)
+        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "mark-departed":
+        receipt = pipeline.mark_order_departed(
+            args.order_id,
+            departed_at=args.departed_at,
+            batch_id=args.batch_id,
+        )
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "cancel-order":
+        receipt = pipeline.cancel_dispatch_order(
+            args.order_id,
+            record_id=args.record_id,
+            cancel_time=args.cancel_time,
+            dispatched=True if args.dispatched else None,
+            departure_time=args.departure_time,
+            reason=args.reason,
+            batch_id=args.batch_id,
+        )
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "serve":

@@ -46,5 +46,13 @@
     "total_machine_slots": 14,
     "total_subsidy_mu": "1200.00",
     "subsidy_quantum": "0.01"
+  },
+  "subsidy_quota": {
+    "default_scope_id": "caonan_county_subsidy_2026w23",
+    "feasibility_buffer_minutes": 0.0,
+    "borrow_max_distance_km": 60.0,
+    "allow_neighbor_borrow": true,
+    "allow_partial_grant": false,
+    "reserve_lender_own_demand": true
   }
 }

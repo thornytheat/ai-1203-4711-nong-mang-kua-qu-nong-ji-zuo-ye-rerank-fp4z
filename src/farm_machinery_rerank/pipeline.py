@@ -5,7 +5,7 @@ import json
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from farm_machinery_rerank.config_loader import (
     DispatchRuntimeSettings,
@@ -37,6 +37,12 @@ from farm_machinery_rerank.route_cost_estimator import (
     RouteEstimatorConfig,
     load_historical_route_samples,
 )
+from farm_machinery_rerank.subsidy_quota import (
+    SubsidyCandidate,
+    SubsidyPlannerConfig,
+    SubsidyQuotaService,
+    SubsidyQuotaSpec,
+)
 from farm_machinery_rerank.tractor_dispatch_log import TractorDispatchLogService
 
 
@@ -59,6 +65,7 @@ class FarmMachineryDispatchPipeline:
         self._balance_guard = CountyBalanceGuardService(
             subsidy_quantum=self._settings.subsidy_quantum
         )
+        self._subsidy_quota = self._build_subsidy_quota_service()
         self._calibration_artifacts: CalibrationArtifacts = self._bootstrap_calibration()
 
     @property
@@ -68,6 +75,28 @@ class FarmMachineryDispatchPipeline:
     @property
     def ledger(self) -> TractorDispatchLogService:
         return self._ledger
+
+    @property
+    def subsidy_quota(self) -> SubsidyQuotaService:
+        """M8 补贴亩数额度台账（幂等分配 / 并发守恒 / 撤单裁定）。"""
+        return self._subsidy_quota
+
+    def _build_subsidy_quota_service(self) -> SubsidyQuotaService:
+        sq_cfg = self._settings.policy_data.get("subsidy_quota", {}) or {}
+        planner_config = SubsidyPlannerConfig(
+            quantum=self._settings.subsidy_quantum,
+            feasibility_buffer_minutes=float(sq_cfg.get("feasibility_buffer_minutes", 0.0)),
+            borrow_max_distance_km=float(sq_cfg.get("borrow_max_distance_km", 60.0)),
+            allow_neighbor_borrow=bool(sq_cfg.get("allow_neighbor_borrow", True)),
+            allow_partial_grant=bool(sq_cfg.get("allow_partial_grant", False)),
+            reserve_lender_own_demand=bool(sq_cfg.get("reserve_lender_own_demand", True)),
+        )
+        return SubsidyQuotaService(
+            db_path=self._settings.db_path,
+            quantum=self._settings.subsidy_quantum,
+            planner_config=planner_config,
+            catalog_townships=self._settings.catalog_data.get("townships", {}),
+        )
 
     @property
     def calibration_artifacts(self) -> CalibrationArtifacts:
@@ -259,8 +288,10 @@ class FarmMachineryDispatchPipeline:
         total_slots_override: int | None = None,
         total_subsidy_mu_override: Decimal | None = None,
         persist: bool = True,
+        subsidy_quota_spec: dict[str, Any] | SubsidyQuotaSpec | None = None,
     ) -> dict[str, Any]:
-        """Executes full M1..M7 dispatch ranking, fleet mix rerank, balance guard, and SQLite log."""
+        """Executes full M1..M7 dispatch ranking, fleet mix rerank, balance guard,
+        M8 subsidy-mu quota adjudication, and SQLite log."""
         payload_with_version = dict(payload)
         payload_with_version["window_version"] = self._settings.window_version
         intake_batch = self._intake.ingest_payload(payload_with_version)
@@ -319,6 +350,41 @@ class FarmMachineryDispatchPipeline:
             total_subsidy_mu_budget=subsidy_budget,
         )
 
+        # M8：在精排重排结果上落实补贴亩数——可行性裁定、本乡优先、邻乡借调
+        # 范围裁定与额度约束下重排；同一 batch_id 重试幂等回放，并发事务守恒。
+        subsidy_candidates = self._build_subsidy_candidates(
+            fleet_items=fleet_result.items,
+            valid_orders=intake_batch.valid_orders,
+            route_estimates=route_batch.estimates,
+            batch_id=intake_batch.batch_id,
+            decision_time=intake_batch.dispatch_time,
+        )
+        subsidy_spec = self._resolve_subsidy_quota_spec(
+            payload=payload,
+            explicit_spec=subsidy_quota_spec,
+            quota_report=quota_report,
+        )
+        subsidy_result = self._subsidy_quota.allocate_batch(
+            batch_id=intake_batch.batch_id,
+            candidates=subsidy_candidates,
+            quota_spec=subsidy_spec,
+            persist=persist,
+        )
+        subsidy_by_order = {decision.order_id: decision for decision in subsidy_result.decisions}
+
+        fleet_payload = fleet_result.to_dict()
+        for fleet_item in fleet_payload["items"]:
+            decision = subsidy_by_order.get(str(fleet_item["order_id"]))
+            if decision is None:
+                fleet_item["subsidy"] = None
+                continue
+            decision_dict = decision.to_dict()
+            fleet_item["subsidy_decision"] = decision.decision
+            fleet_item["subsidy_approved_mu"] = str(decision.approved_mu)
+            fleet_item["subsidy_feasible"] = decision.feasibility.feasible
+            fleet_item["subsidy_quota_sources"] = decision_dict["quota_sources"]
+            fleet_item["subsidy_reject_reason"] = decision.reject_reason_code
+
         response_snapshot: dict[str, Any] = {
             "batch_id": intake_batch.batch_id,
             "status_code": ranking_batch.status_code,
@@ -336,8 +402,14 @@ class FarmMachineryDispatchPipeline:
             "calibration": self._calibration_artifacts.to_dict(),
             "ood_rejected_order_ids": list(ranking_batch.excluded_ood_order_ids),
             "ranking_metrics": ranking_batch.metrics.to_dict(),
-            "fleet_mix": fleet_result.to_dict(),
+            "fleet_mix": fleet_payload,
             "county_balance": quota_report.to_dict(),
+            "subsidy_allocation": subsidy_result.to_dict(),
+            # 回执别名：不同消费方对补贴回执段的命名习惯
+            "subsidy": subsidy_result.to_dict(),
+            "subsidy_receipt": subsidy_result.to_dict(),
+            "subsidy_quota_allocation": subsidy_result.to_dict(),
+            "quota_allocation": subsidy_result.to_dict(),
         }
 
         if persist:
@@ -352,8 +424,154 @@ class FarmMachineryDispatchPipeline:
                 full_snapshot=response_snapshot,
             )
             response_snapshot["ledger_entry"] = ledger_entry.to_dict()
+            self._subsidy_quota.attach_run_id(intake_batch.batch_id, int(ledger_entry.run_id))
 
         return response_snapshot
+
+    def _build_subsidy_candidates(
+        self,
+        *,
+        fleet_items: Sequence[Any],
+        valid_orders: Sequence[Any],
+        route_estimates: Sequence[Any],
+        batch_id: str,
+        decision_time: datetime,
+    ) -> list[SubsidyCandidate]:
+        order_by_id = {order.order_id: order for order in valid_orders}
+        estimate_by_id = {estimate.order_id: estimate for estimate in route_estimates}
+        township_names = {
+            tid: str(entry.get("name", tid))
+            for tid, entry in self._settings.catalog_data.get("townships", {}).items()
+        }
+        candidates: list[SubsidyCandidate] = []
+        for item in fleet_items:
+            order = order_by_id.get(item.order_id)
+            estimate = estimate_by_id.get(item.order_id)
+            if order is None or estimate is None:
+                continue
+            candidates.append(
+                SubsidyCandidate(
+                    order_id=item.order_id,
+                    batch_id=batch_id,
+                    township_id=item.township_id,
+                    township_name=township_names.get(item.township_id, item.township_id),
+                    area_mu=Decimal(item.area_mu_str),
+                    machine_type=item.machine_type,
+                    decision_time=decision_time,
+                    window_start=order.window.start,
+                    window_end=order.window.end,
+                    transit_minutes=float(estimate.estimated_transit_min),
+                    work_hours=float(estimate.estimated_work_hours),
+                    rank_score=float(item.diversity_adjusted_score),
+                    dispatch_position=item.dispatch_position,
+                    distance_km=float(estimate.straight_distance_km),
+                    crew_id=item.crew_id,
+                    crew_name=item.crew_name,
+                )
+            )
+        return candidates
+
+    def _resolve_subsidy_quota_spec(
+        self,
+        *,
+        payload: dict[str, Any],
+        explicit_spec: dict[str, Any] | SubsidyQuotaSpec | None,
+        quota_report: Any,
+    ) -> SubsidyQuotaSpec:
+        """额度规格优先级：显式参数 / 请求体 subsidy_quota 段 > M6 守恒分摊目标。
+
+        显式给出的乡镇额度覆盖 M6 目标；未显式给出的乡镇回退 M6 最大余额
+        分摊值，保证额度池覆盖全部在目录乡镇。
+        """
+        if isinstance(explicit_spec, SubsidyQuotaSpec):
+            return explicit_spec
+
+        fallback_quota = {
+            alloc.township_id: alloc.allocated_subsidy_mu for alloc in quota_report.allocations
+        }
+        fallback_names = {alloc.township_id: alloc.township_name for alloc in quota_report.allocations}
+        default_scope = str(
+            self._settings.policy_data.get("subsidy_quota", {}).get("default_scope_id", "caonan_county_subsidy")
+        )
+
+        raw_spec: Mapping[str, Any] | None = None
+        if isinstance(explicit_spec, Mapping):
+            raw_spec = explicit_spec
+        elif isinstance(payload.get("subsidy_quota"), Mapping):
+            raw_spec = payload["subsidy_quota"]
+
+        if raw_spec is None:
+            return self._subsidy_quota.build_spec_from_payload(
+                None,
+                fallback_quota=fallback_quota,
+                fallback_names=fallback_names,
+                scope_id=default_scope,
+            )
+
+        spec = self._subsidy_quota.build_spec_from_payload(raw_spec, scope_id=default_scope)
+        merged_quota = dict(fallback_quota)
+        merged_quota.update(spec.township_quota_mu)
+        merged_names = dict(fallback_names)
+        merged_names.update(spec.township_names)
+        return SubsidyQuotaSpec(
+            scope_id=spec.scope_id or default_scope,
+            township_quota_mu=merged_quota,
+            township_names=merged_names,
+            township_coords=spec.township_coords,
+            county_name=spec.county_name,
+        )
+
+    def _default_subsidy_scope(self) -> str:
+        return str(
+            self._settings.policy_data.get("subsidy_quota", {}).get(
+                "default_scope_id", "caonan_county_subsidy"
+            )
+        )
+
+    def subsidy_quota_snapshot(self, scope_id: str | None = None) -> dict[str, Any]:
+        return self._subsidy_quota.get_snapshot(scope_id or self._default_subsidy_scope()).to_dict()
+
+    def subsidy_allocation_receipt(self, batch_id: str) -> dict[str, Any] | None:
+        result = self._subsidy_quota.get_batch_allocation(batch_id)
+        return result.to_dict() if result is not None else None
+
+    def mark_order_departed(
+        self,
+        order_id: str,
+        *,
+        departed_at: datetime | str | None = None,
+        batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._subsidy_quota.mark_order_departed(
+            order_id,
+            departed_at=departed_at,
+            batch_id=batch_id,
+        ).to_dict()
+
+    def cancel_dispatch_order(
+        self,
+        order_id: str,
+        *,
+        record_id: str | None = None,
+        cancel_time: datetime | str | None = None,
+        dispatched: bool | None = None,
+        departure_time: datetime | str | None = None,
+        reason: str | None = None,
+        batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._subsidy_quota.cancel_order(
+            order_id,
+            record_id=record_id,
+            cancel_time=cancel_time,
+            dispatched=dispatched,
+            departure_time=departure_time,
+            reason=reason,
+            batch_id=batch_id,
+        ).to_dict()
+
+    def upsert_subsidy_quota(self, payload: dict[str, Any]) -> dict[str, Any]:
+        spec = self._subsidy_quota.build_spec_from_payload(payload)
+        return self._subsidy_quota.ensure_scope(spec).to_dict()
 
     def run_dispatch_file(
         self,
@@ -365,6 +583,7 @@ class FarmMachineryDispatchPipeline:
         demands: list[TownshipQuotaDemand] | None = None
         slots_override: int | None = None
         subsidy_override: Decimal | None = None
+        subsidy_spec: dict[str, Any] | None = None
         if quota_path is not None:
             quota_data = json.loads(Path(quota_path).read_text(encoding="utf-8"))
             slots_override = int(quota_data["total_machine_slots"])
@@ -378,10 +597,32 @@ class FarmMachineryDispatchPipeline:
                 )
                 for item in quota_data["townships"]
             ]
+            # 配额文件可显式给出各乡镇补贴亩数（subsidy_mu / quota_mu），
+            # 作为 M8 额度池的权威额度来源；缺省则回退 M6 最大余额分摊目标。
+            township_specs: list[dict[str, Any]] = []
+            has_explicit_mu = False
+            for item in quota_data["townships"]:
+                entry: dict[str, Any] = {
+                    "township_id": str(item["township_id"]),
+                    "township_name": str(item["township_name"]),
+                }
+                for mu_key in ("subsidy_mu", "quota_mu", "allocated_subsidy_mu"):
+                    if item.get(mu_key) is not None:
+                        entry["subsidy_mu"] = str(item[mu_key])
+                        has_explicit_mu = True
+                        break
+                township_specs.append(entry)
+            if has_explicit_mu or quota_data.get("scope_id"):
+                subsidy_spec = {
+                    "scope_id": str(quota_data.get("scope_id") or "caonan_county_subsidy"),
+                    "county_name": quota_data.get("county_name"),
+                    "townships": township_specs,
+                }
         return self.run_dispatch(
             payload=payload,
             township_demands=demands,
             total_slots_override=slots_override,
             total_subsidy_mu_override=subsidy_override,
             persist=persist,
+            subsidy_quota_spec=subsidy_spec,
         )

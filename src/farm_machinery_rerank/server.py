@@ -13,11 +13,17 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "服务健康检查与 SQLite WAL 状态"},
     {"method": "GET", "path": "/routes", "summary": "列出全部可用 HTTP API 路由"},
     {"method": "POST", "path": "/api/v1/intake", "summary": "农机作业候选单接入、半开窗校验与脏单隔离"},
-    {"method": "POST", "path": "/api/v1/dispatch/rank", "summary": "执行全链路精排、机型多样性重排、配额守恒与台账落库"},
+    {"method": "POST", "path": "/api/v1/dispatch/rank", "summary": "执行全链路精排、机型多样性重排、配额守恒、补贴亩数落实与台账落库"},
     {"method": "POST", "path": "/api/v1/dispatch/calibrate", "summary": "按历史窗口重新拟合爽约校准温度并写入版本表"},
     {"method": "POST", "path": "/api/v1/policy/update", "summary": "更新成熟窗/校准/策略版本并触发下游缓存失效"},
     {"method": "GET", "path": "/api/v1/dispatch/ledger", "summary": "查询 SQLite WAL 派单台账与激活版本状态"},
     {"method": "POST", "path": "/api/v1/dispatch/export", "summary": "原子导出指定派单批次 JSON 快照"},
+    {"method": "GET", "path": "/api/v1/subsidy/quota", "summary": "查询补贴亩数额度池占用 / 可用与乡镇账"},
+    {"method": "POST", "path": "/api/v1/subsidy/quota", "summary": "初始化或刷新县域各乡镇补贴亩数额度"},
+    {"method": "GET", "path": "/api/v1/subsidy/allocation", "summary": "按 batch_id 回放补贴额度裁定回执（幂等结果）"},
+    {"method": "POST", "path": "/api/v1/dispatch/depart", "summary": "登记农机出车；出车后晚到撤单仍占原额度"},
+    {"method": "POST", "path": "/api/v1/dispatch/cancel", "summary": "送达撤单记录并按出车状态裁定额度释放或保留"},
+    {"method": "GET", "path": "/api/v1/subsidy/cancellations", "summary": "查询撤单记录与额度裁定流水"},
 )
 
 
@@ -96,6 +102,40 @@ class DispatchRequestHandler(BaseHTTPRequestHandler):
                 limit = 20
             summary = pipeline.ledger.list_runs(limit=limit)
             self._send_json(HTTPStatus.OK, summary.to_dict())
+            return
+
+        if path == "/api/v1/subsidy/quota":
+            scope_id = query.get("scope_id", [None])[0]
+            self._send_json(HTTPStatus.OK, pipeline.subsidy_quota_snapshot(scope_id))
+            return
+
+        if path == "/api/v1/subsidy/allocation":
+            batch_id = query.get("batch_id", [""])[0]
+            if not batch_id:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "missing_batch_id", "detail": "batch_id query parameter is required"},
+                )
+                return
+            receipt = pipeline.subsidy_allocation_receipt(batch_id)
+            if receipt is None:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "allocation_not_found", "batch_id": batch_id},
+                )
+                return
+            self._send_json(HTTPStatus.OK, receipt)
+            return
+
+        if path == "/api/v1/subsidy/cancellations":
+            order_id = query.get("order_id", [None])[0]
+            raw_limit = query.get("limit", ["50"])[0]
+            try:
+                limit = max(1, min(500, int(raw_limit)))
+            except ValueError:
+                limit = 50
+            records = pipeline.subsidy_quota.list_cancellation_records(order_id=order_id, limit=limit)
+            self._send_json(HTTPStatus.OK, {"cancellations": records, "count": len(records)})
             return
 
         self._send_json(
@@ -180,6 +220,49 @@ class DispatchRequestHandler(BaseHTTPRequestHandler):
                     output_path=export_path,
                 )
                 self._send_json(HTTPStatus.OK, receipt.to_dict())
+                return
+
+            if path == "/api/v1/subsidy/quota":
+                snapshot = pipeline.upsert_subsidy_quota(payload)
+                self._send_json(HTTPStatus.OK, snapshot)
+                return
+
+            if path == "/api/v1/dispatch/depart":
+                if not payload.get("order_id"):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "missing_order_id", "detail": "order_id is required"},
+                    )
+                    return
+                result = pipeline.mark_order_departed(
+                    str(payload["order_id"]),
+                    departed_at=payload.get("departed_at") or payload.get("departure_time"),
+                    batch_id=(str(payload["batch_id"]) if payload.get("batch_id") else None),
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/api/v1/dispatch/cancel":
+                if not payload.get("order_id"):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "missing_order_id", "detail": "order_id is required"},
+                    )
+                    return
+                result = pipeline.cancel_dispatch_order(
+                    str(payload["order_id"]),
+                    record_id=(str(payload["record_id"]) if payload.get("record_id") else None),
+                    cancel_time=payload.get("cancel_time") or payload.get("received_at"),
+                    dispatched=(
+                        bool(payload["dispatched"])
+                        if payload.get("dispatched") is not None
+                        else (bool(payload["already_dispatched"]) if payload.get("already_dispatched") is not None else None)
+                    ),
+                    departure_time=payload.get("departure_time") or payload.get("departed_at"),
+                    reason=(str(payload["reason"]) if payload.get("reason") else None),
+                    batch_id=(str(payload["batch_id"]) if payload.get("batch_id") else None),
+                )
+                self._send_json(HTTPStatus.OK, result)
                 return
         except KeyError as exc:
             self._send_json(
